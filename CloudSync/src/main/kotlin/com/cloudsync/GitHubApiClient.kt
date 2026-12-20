@@ -1,5 +1,6 @@
 package com.cloudsync
 
+import com.fasterxml.jackson.databind.DeserializationFeature
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.fasterxml.jackson.module.kotlin.readValue
 import com.lagradost.api.Log
@@ -32,6 +33,7 @@ object GitHubApiClient {
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
     private val mapper = jacksonObjectMapper()
+        .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
@@ -52,24 +54,25 @@ object GitHubApiClient {
                 .get()
                 .build()
 
-            val response = client.newCall(request).execute()
-            if (!response.isSuccessful) {
-                Log.e(TAG, "Failed to list gists: ${response.code}")
-                return null
+            return client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    Log.e(TAG, "Failed to list gists: ${response.code}")
+                    return@use null
+                }
+
+                val body = response.body?.string() ?: return@use null
+                val gists = mapper.readValue<List<Map<String, Any?>>>(body)
+
+                val gist = gists.firstOrNull { (it["description"] as? String) == GIST_DESCRIPTION }
+                if (gist != null) {
+                    val id = gist["id"] as? String
+                    Log.d(TAG, "Found existing sync gist: $id")
+                    return@use id
+                }
+
+                Log.d(TAG, "No existing sync gist found")
+                null
             }
-
-            val body = response.body?.string() ?: return null
-            val gists = mapper.readValue<List<Map<String, Any?>>>(body)
-
-            val gist = gists.firstOrNull { (it["description"] as? String) == GIST_DESCRIPTION }
-            if (gist != null) {
-                val id = gist["id"] as? String
-                Log.d(TAG, "Found existing sync gist: $id")
-                return id
-            }
-
-            Log.d(TAG, "No existing sync gist found")
-            return null
         } catch (e: Exception) {
             Log.e(TAG, "Error finding gist: ${e.message}")
             return null
@@ -104,18 +107,19 @@ object GitHubApiClient {
                 .post(requestBody)
                 .build()
 
-            val response = client.newCall(request).execute()
-            if (!response.isSuccessful) {
-                Log.e(TAG, "Failed to create gist: ${response.code} — ${response.body?.string()}")
-                return null
+            return client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    Log.e(TAG, "Failed to create gist: ${response.code} — ${response.body?.string()}")
+                    return@use null
+                }
+
+                val body = response.body?.string() ?: return@use null
+                val gistResponse = mapper.readValue<Map<String, Any?>>(body)
+                val gistId = gistResponse["id"] as? String
+
+                Log.d(TAG, "Created sync gist: $gistId")
+                gistId
             }
-
-            val body = response.body?.string() ?: return null
-            val gistResponse = mapper.readValue<Map<String, Any?>>(body)
-            val gistId = gistResponse["id"] as? String
-
-            Log.d(TAG, "Created sync gist: $gistId")
-            return gistId
         } catch (e: Exception) {
             Log.e(TAG, "Error creating gist: ${e.message}")
             return null
@@ -135,30 +139,31 @@ object GitHubApiClient {
                 .get()
                 .build()
 
-            val response = client.newCall(request).execute()
-            if (!response.isSuccessful) {
-                if (response.code == 429 || response.code == 403) {
-                    val retryAfter = response.header("Retry-After")?.toIntOrNull() ?: 60
-                    Log.w(TAG, "Rate limited on fetch: ${response.code}, retry after ${retryAfter}s")
-                    return ApiResult.RateLimited(retryAfter)
+            return client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    if (response.code == 429 || response.code == 403) {
+                        val retryAfter = response.header("Retry-After")?.toIntOrNull() ?: 60
+                        Log.w(TAG, "Rate limited on fetch: ${response.code}, retry after ${retryAfter}s")
+                        return@use ApiResult.RateLimited(retryAfter)
+                    }
+                    Log.e(TAG, "Failed to fetch gist: ${response.code}")
+                    return@use ApiResult.Error("Failed to fetch gist", response.code)
                 }
-                Log.e(TAG, "Failed to fetch gist: ${response.code}")
-                return ApiResult.Error("Failed to fetch gist", response.code)
+
+                val body = response.body?.string()
+                    ?: return@use ApiResult.Error("Empty response body")
+                val gistResponse = mapper.readValue<Map<String, Any?>>(body)
+
+                @Suppress("UNCHECKED_CAST")
+                val files = gistResponse["files"] as? Map<String, Map<String, Any?>>
+                    ?: return@use ApiResult.Error("No files in gist")
+                val syncFile = files[SYNC_FILE_NAME]
+                    ?: return@use ApiResult.Error("Sync file not found in gist")
+                val content = syncFile["content"] as? String
+                    ?: return@use ApiResult.Error("No content in sync file")
+
+                ApiResult.Success(mapper.readValue<SyncPayload>(content))
             }
-
-            val body = response.body?.string()
-                ?: return ApiResult.Error("Empty response body")
-            val gistResponse = mapper.readValue<Map<String, Any?>>(body)
-
-            @Suppress("UNCHECKED_CAST")
-            val files = gistResponse["files"] as? Map<String, Map<String, Any?>>
-                ?: return ApiResult.Error("No files in gist")
-            val syncFile = files[SYNC_FILE_NAME]
-                ?: return ApiResult.Error("Sync file not found in gist")
-            val content = syncFile["content"] as? String
-                ?: return ApiResult.Error("No content in sync file")
-
-            return ApiResult.Success(mapper.readValue<SyncPayload>(content))
         } catch (e: Exception) {
             Log.e(TAG, "Error fetching gist: ${e.message}")
             return ApiResult.Error("Exception: ${e.message}")
@@ -201,19 +206,20 @@ object GitHubApiClient {
                 .patch(requestBody)
                 .build()
 
-            val response = client.newCall(request).execute()
-            if (!response.isSuccessful) {
-                if (response.code == 429 || response.code == 403) {
-                    val retryAfter = response.header("Retry-After")?.toIntOrNull() ?: 60
-                    Log.w(TAG, "Rate limited on update: ${response.code}, retry after ${retryAfter}s")
-                    return ApiResult.RateLimited(retryAfter)
+            return client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    if (response.code == 429 || response.code == 403) {
+                        val retryAfter = response.header("Retry-After")?.toIntOrNull() ?: 60
+                        Log.w(TAG, "Rate limited on update: ${response.code}, retry after ${retryAfter}s")
+                        return@use ApiResult.RateLimited(retryAfter)
+                    }
+                    Log.e(TAG, "Failed to update gist: ${response.code} — ${response.body?.string()}")
+                    return@use ApiResult.Error("Failed to update gist", response.code)
                 }
-                Log.e(TAG, "Failed to update gist: ${response.code} — ${response.body?.string()}")
-                return ApiResult.Error("Failed to update gist", response.code)
-            }
 
-            Log.d(TAG, "Successfully updated sync gist")
-            return ApiResult.Success(true)
+                Log.d(TAG, "Successfully updated sync gist")
+                ApiResult.Success(true)
+            }
         } catch (e: Exception) {
             Log.e(TAG, "Error updating gist: ${e.message}")
             return ApiResult.Error("Exception: ${e.message}")
@@ -242,25 +248,26 @@ object GitHubApiClient {
                 .get()
                 .build()
 
-            val response = client.newCall(request).execute()
-            if (!response.isSuccessful) {
-                Log.e(TAG, "Token validation failed: ${response.code}")
-                return false
-            }
+            return client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    Log.e(TAG, "Token validation failed: ${response.code}")
+                    return@use false
+                }
 
-            // Check X-OAuth-Scopes header for 'gist' scope
-            val scopes = response.header("X-OAuth-Scopes") ?: ""
-            val hasGistScope = scopes.split(",").map { it.trim() }.any {
-                it == "gist" || it == "repo" // repo scope includes gist
-            }
+                // Check X-OAuth-Scopes header for 'gist' scope
+                val scopes = response.header("X-OAuth-Scopes") ?: ""
+                val hasGistScope = scopes.split(",").map { it.trim() }.any {
+                    it == "gist" || it == "repo" // repo scope includes gist
+                }
 
-            if (!hasGistScope) {
-                Log.w(TAG, "Token missing 'gist' scope. Available scopes: $scopes")
-                // Fine-grained tokens don't report scopes this way, so we'll still return true
-            }
+                if (!hasGistScope) {
+                    Log.w(TAG, "Token missing 'gist' scope. Available scopes: $scopes")
+                    // Fine-grained tokens don't report scopes this way, so we'll still return true
+                }
 
-            Log.d(TAG, "Token validated successfully")
-            return true
+                Log.d(TAG, "Token validated successfully")
+                true
+            }
         } catch (e: Exception) {
             Log.e(TAG, "Token validation error: ${e.message}")
             return false
@@ -279,8 +286,9 @@ object GitHubApiClient {
                 .delete()
                 .build()
 
-            val response = client.newCall(request).execute()
-            return response.isSuccessful
+            return client.newCall(request).execute().use { response ->
+                response.isSuccessful
+            }
         } catch (e: Exception) {
             Log.e(TAG, "Error deleting gist: ${e.message}")
             return false

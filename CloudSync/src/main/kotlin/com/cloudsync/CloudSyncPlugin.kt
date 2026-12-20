@@ -8,12 +8,14 @@ import com.lagradost.cloudstream3.CloudStreamApp
 import android.os.Handler
 import android.os.Looper
 import android.widget.Toast
+import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.plugins.CloudstreamPlugin
 import com.lagradost.cloudstream3.plugins.Plugin
 import com.lagradost.cloudstream3.utils.DataStore.getSharedPrefs
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.getKey
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.setKey
 import kotlinx.coroutines.*
+import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicBoolean
 
 @CloudstreamPlugin
@@ -27,6 +29,7 @@ class CloudSyncPlugin : Plugin() {
     private var pauseDebounceJob: Job? = null
     private var lifecycleCallbacks: android.app.Application.ActivityLifecycleCallbacks? = null
     private var registeredApp: android.app.Application? = null
+    private val listenersInitialized = AtomicBoolean(false)
 
     /** Unique instance ID to prevent leaks when plugin is hot-reloaded */
     private val instanceId = System.identityHashCode(this).toString()
@@ -103,6 +106,17 @@ class CloudSyncPlugin : Plugin() {
         internal const val LAST_SYNC_KEY = "CLOUDSYNC_LAST_SYNC"
         internal const val LAST_SYNC_RESULT_KEY = "CLOUDSYNC_LAST_RESULT"
 
+        private val mainHandler = Handler(Looper.getMainLooper())
+        private val pendingUIRefresh = AtomicBoolean(false)
+        private var activeInstanceRef: WeakReference<CloudSyncPlugin>? = null
+
+        /**
+         * Ensure sync listeners are started after first-time configuration or import.
+         */
+        fun ensureSyncListenersStarted(context: Context) {
+            activeInstanceRef?.get()?.ensureSyncListeners(context)
+        }
+
         /**
          * Get current sync credentials.
          */
@@ -137,62 +151,102 @@ class CloudSyncPlugin : Plugin() {
         }
 
         /**
-         * Trigger CloudStream's UI reload events via reflection so that
-         * freshly synced data (bookmarks, continue watching, etc.) appears
-         * without requiring a manual app restart.
+         * Trigger CloudStream's UI reload events on the main thread so that
+         * freshly synced Continue Watching and Bookmarks appear immediately
+         * without requiring a tab switch or app restart.
+         *
+         * We intentionally fire bookmarksUpdatedEvent (which calls
+         * HomeViewModel.reloadStored() -> loadResumeWatching() + loadStoredData())
+         * and reloadLibraryEvent instead of reloadHomeEvent (which forces a slow,
+         * unnecessary full network reload of the homepage provider).
+         *
+         * If no observers are registered yet (cold-start race where HomeViewModel
+         * hasn't initialized), pendingUIRefresh is set so MainActivity.onResume
+         * retries automatically.
          */
-        fun triggerUIRefresh() {
-            try {
-                val mainActivityClass = Class.forName("com.lagradost.cloudstream3.MainActivity")
+        fun triggerUIRefresh(retryIfNoObserver: Boolean = true) {
+            val fire = Runnable {
+                var delivered = false
+                try {
+                    val bookmarksObservers = MainActivity.bookmarksUpdatedEvent.size
+                    if (bookmarksObservers > 0) {
+                        MainActivity.bookmarksUpdatedEvent.invoke(true)
+                        delivered = true
+                        Log.d(TAG, "Triggered bookmarksUpdatedEvent ($bookmarksObservers observers)")
+                    } else {
+                        Log.d(TAG, "bookmarksUpdatedEvent has 0 observers yet — deferring refresh")
+                    }
+                    if (MainActivity.reloadLibraryEvent.size > 0) {
+                        MainActivity.reloadLibraryEvent.invoke(true)
+                        Log.d(TAG, "Triggered reloadLibraryEvent")
+                    }
+                } catch (e: Throwable) {
+                    Log.w(TAG, "Direct UI event invoke failed, trying reflection: ${e.message}")
+                    delivered = triggerUIRefreshViaReflection()
+                }
 
-                // Obtain the companion object singleton (stored as static field "Companion")
+                if (delivered) {
+                    pendingUIRefresh.set(false)
+                } else if (retryIfNoObserver) {
+                    pendingUIRefresh.set(true)
+                    // Retry shortly in case HomeViewModel finishes init right after plugin load
+                    mainHandler.postDelayed({
+                        if (pendingUIRefresh.get()) {
+                            triggerUIRefresh(retryIfNoObserver = false)
+                        }
+                    }, 1500L)
+                }
+            }
+
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                fire.run()
+            } else {
+                mainHandler.post(fire)
+            }
+        }
+
+        private fun triggerUIRefreshViaReflection(): Boolean {
+            return try {
+                val mainActivityClass = Class.forName("com.lagradost.cloudstream3.MainActivity")
                 val companionField = mainActivityClass.getDeclaredField("Companion")
                 companionField.isAccessible = true
-                val companion = companionField.get(null)
-                    ?: run {
-                        Log.w(TAG, "MainActivity.Companion is null — cannot refresh UI")
-                        return
-                    }
+                val companion = companionField.get(null) ?: return false
 
-                // Fire each event on the main thread
-                for (eventName in listOf("bookmarksUpdatedEvent", "reloadHomeEvent", "reloadLibraryEvent")) {
+                var anyInvoked = false
+                for (eventName in listOf("bookmarksUpdatedEvent", "reloadLibraryEvent")) {
                     var eventObj: Any? = null
-                    
                     try {
-                        // 1. Try getter on Companion object (e.g. getReloadHomeEvent())
                         val getterName = "get" + eventName.replaceFirstChar { it.uppercase() }
-                        val getterMethod = companion.javaClass.getMethod(getterName)
-                        eventObj = getterMethod.invoke(companion)
-                    } catch (e: Exception) {
+                        eventObj = companion.javaClass.getMethod(getterName).invoke(companion)
+                    } catch (_: Exception) {
                         try {
-                            // 2. Try backing field on MainActivity directly (Kotlin default for Companion vals)
                             val eventField = mainActivityClass.getDeclaredField(eventName)
                             eventField.isAccessible = true
                             eventObj = eventField.get(null)
-                        } catch (e2: Exception) {
+                        } catch (_: Exception) {
                             try {
-                                // 3. Try field on Companion object
                                 val eventField = companion.javaClass.getDeclaredField(eventName)
                                 eventField.isAccessible = true
                                 eventObj = eventField.get(companion)
-                            } catch (e3: Exception) {
-                                Log.w(TAG, "Could not find $eventName")
-                            }
+                            } catch (_: Exception) {}
                         }
                     }
-                    
+
                     if (eventObj != null) {
                         try {
                             val invokeMethod = eventObj.javaClass.getMethod("invoke", Any::class.java)
                             invokeMethod.invoke(eventObj, true)
-                            Log.d(TAG, "Triggered $eventName")
+                            anyInvoked = true
+                            Log.d(TAG, "Triggered $eventName via reflection")
                         } catch (e: Exception) {
                             Log.w(TAG, "Could not invoke $eventName: ${e.message}")
                         }
                     }
                 }
+                anyInvoked
             } catch (e: Exception) {
-                Log.e(TAG, "Failed to trigger UI refresh: ${e.message}")
+                Log.e(TAG, "Failed reflection UI refresh: ${e.message}")
+                false
             }
         }
     }
@@ -200,6 +254,7 @@ class CloudSyncPlugin : Plugin() {
     override fun load(context: Context) {
         // Register this instance as the single active instance
         System.setProperty("CloudSync_Active_Instance", instanceId)
+        activeInstanceRef = WeakReference(this)
 
         activity = context as? AppCompatActivity
 
@@ -211,43 +266,42 @@ class CloudSyncPlugin : Plugin() {
             CloudSyncSettings.showSettingsDialog(ctx)
         }
 
-        Log.d(TAG, "CloudSync v6 plugin loaded")
+        Log.d(TAG, "CloudSync v12 plugin loaded")
 
-        // Auto-sync on plugin load (app open) if configured
+        // Always register lifecycle callbacks so deferred UI refresh and optional
+        // donation popup dismissal work even before sync is configured.
+        setupLifecycleCallbacks(context)
+
+        // Start optional startup donation popup scan immediately if we have an Activity
+        activity?.let { act ->
+            DonationPopupDismisser.startStartupScan(act)
+        }
+
+        // Auto-sync on plugin load (app open) via unified dispatcher so UI refresh
+        // and rate-limit/coalescing logic always run consistently.
         val creds = getCredentials()
-        if (creds.isConfigured() && creds.syncOnOpen) {
-            pluginScope.launch {
-                try {
-                    delay(2000) // Wait for app to initialize
+        if (creds.isConfigured()) {
+            ensureSyncListeners(context)
+            if (creds.syncOnOpen) {
+                pluginScope.launch {
+                    delay(1500) // Allow app UI and HomeViewModel to settle
+                    if (!isCurrentInstance()) return@launch
                     val ctx = CloudStreamApp.context ?: activity ?: return@launch
                     Log.d(TAG, "Auto-sync on app open...")
-                    val result = if (creds.syncMethod == "pocketbase") {
-                        PocketBaseSyncManager.fullSync(ctx, creds)
-                    } else {
-                        GitHubSyncManager.fullSync(ctx, creds)
-                    }
-                    saveLastSyncResult(result)
-                    if (result.success) {
-                        if (result.itemsPulled > 0) {
-                            withContext(Dispatchers.Main) {
-                                if (creds.showSyncToasts) showToast("☁️ Synced: ${result.message}")
-                            }
-                        } else {
-                            withContext(Dispatchers.Main) {
-                                if (creds.showSyncToasts) showToast("☁️ Synced: ${result.message}")
-                            }
-                        }
-                    }
-                } catch (e: Exception) {
-                    Log.e(TAG, "Auto-sync failed: ${e.message}")
+                    requestSync(ctx, "app_open", force = true)
                 }
             }
         }
+    }
 
-        // Set up all sync triggers
-        if (creds.isConfigured()) {
+    /**
+     * Lazily start SharedPreferences and periodic sync listeners if configured.
+     * Safe to call multiple times (guarded by listenersInitialized).
+     */
+    private fun ensureSyncListeners(context: Context) {
+        if (!getCredentials().isConfigured()) return
+        if (listenersInitialized.compareAndSet(false, true)) {
             setupSharedPrefsListener(context)    // Triggers 1, 5 (pause + episode change)
-            setupLifecycleCallbacks(context)     // Triggers 2, 3 (player close + app background)
             startPeriodicSync(context)           // Trigger 4 (every 20s, dirty-flag gated)
         }
     }
@@ -383,9 +437,6 @@ class CloudSyncPlugin : Plugin() {
      *     data (e.g., user pressed home), sync immediately.
      */
     private fun setupLifecycleCallbacks(context: Context) {
-        val creds = getCredentials()
-        if (!creds.syncOnPlaybackEnd) return
-
         try {
             val app = (context as? android.app.Activity)?.application
                 ?: (context.applicationContext as? android.app.Application)
@@ -403,6 +454,12 @@ class CloudSyncPlugin : Plugin() {
                         return
                     }
                     startedActivityCount--
+
+                    val creds = getCredentials()
+                    if (!creds.isConfigured() || !creds.syncOnPlaybackEnd) {
+                        if (startedActivityCount <= 0) startedActivityCount = 0
+                        return
+                    }
 
                     val activityName = activity.javaClass.simpleName
 
@@ -425,6 +482,8 @@ class CloudSyncPlugin : Plugin() {
 
                 override fun onActivityPaused(activity: android.app.Activity) {
                     if (!isCurrentInstance()) return
+                    val creds = getCredentials()
+                    if (!creds.isConfigured() || !creds.syncOnPlaybackEnd) return
                     // Sync when MainActivity is paused with dirty data
                     // (covers: user pressed Home while watching, or system killed app)
                     val activityName = activity.javaClass.simpleName
@@ -435,14 +494,31 @@ class CloudSyncPlugin : Plugin() {
                 }
 
                 override fun onActivityCreated(activity: android.app.Activity, savedInstanceState: android.os.Bundle?) {}
-                override fun onActivityResumed(activity: android.app.Activity) {}
+
+                override fun onActivityResumed(activity: android.app.Activity) {
+                    if (!isCurrentInstance()) {
+                        registeredApp?.unregisterActivityLifecycleCallbacks(this)
+                        return
+                    }
+                    val activityName = activity.javaClass.simpleName
+                    if (activityName == "MainActivity") {
+                        // Replay any UI refresh that fired before HomeViewModel was ready
+                        if (pendingUIRefresh.get()) {
+                            Log.d(TAG, "MainActivity resumed with pending UI refresh — triggering now")
+                            triggerUIRefresh(retryIfNoObserver = false)
+                        }
+                        // Opt-in startup scan to dismiss donation popups (no-op when disabled)
+                        DonationPopupDismisser.startStartupScan(activity)
+                    }
+                }
+
                 override fun onActivitySaveInstanceState(activity: android.app.Activity, outState: android.os.Bundle) {}
                 override fun onActivityDestroyed(activity: android.app.Activity) {}
             }
 
             app.registerActivityLifecycleCallbacks(lifecycleCallbacks)
             registeredApp = app
-            Log.d(TAG, "Lifecycle callbacks registered (Triggers 2 & 3)")
+            Log.d(TAG, "Lifecycle callbacks registered (Triggers 2 & 3 + UI refresh + popup guard)")
         } catch (e: Exception) {
             Log.e(TAG, "Failed to set up lifecycle callbacks: ${e.message}")
         }
@@ -575,10 +651,8 @@ class CloudSyncPlugin : Plugin() {
                     syncMinIntervalMs = DEFAULT_MIN_INTERVAL_MS
                     Log.d(TAG, "Sync ($trigger) success: ${result.message}")
 
-                    if (result.itemsPulled > 0) {
-                        withContext(Dispatchers.Main) {
-                            triggerUIRefresh()
-                        }
+                    if (result.itemsPulled > 0 || trigger == "app_open") {
+                        triggerUIRefresh()
                     }
 
                     if (creds.showSyncToasts) {
@@ -610,10 +684,20 @@ class CloudSyncPlugin : Plugin() {
     // ═══════════════════════════════════════════════════════════════════════════
 
     /**
+     * Called automatically by CloudStream when the plugin is unloaded,
+     * reloaded, or updated.
+     */
+    override fun beforeUnload() {
+        super.beforeUnload()
+        cleanup()
+    }
+
+    /**
      * Clean up when plugin is unloaded.
      */
     fun cleanup() {
         try {
+            DonationPopupDismisser.stop()
             syncJob?.cancel()
             periodicSyncJob?.cancel()
             pauseDebounceJob?.cancel()

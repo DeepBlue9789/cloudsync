@@ -1,5 +1,6 @@
 package com.cloudsync
 
+import com.fasterxml.jackson.databind.DeserializationFeature
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.fasterxml.jackson.module.kotlin.readValue
 import com.lagradost.api.Log
@@ -13,6 +14,7 @@ object PocketBaseApiClient {
     private const val TAG = "CloudSync-PocketBase"
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     private val mapper = jacksonObjectMapper()
+        .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
@@ -52,15 +54,15 @@ object PocketBaseApiClient {
                     .post(requestBody)
                     .build()
 
-                val response = client.newCall(request).execute()
-                if (response.isSuccessful) {
-                    val body = response.body?.string() ?: continue
+                val token = client.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) return@use null
+                    val body = response.body?.string() ?: return@use null
                     val json = mapper.readValue<Map<String, Any?>>(body)
-                    val token = json["token"] as? String
-                    if (token != null) {
-                        Log.d(TAG, "Authenticated successfully via $endpoint")
-                        return token
-                    }
+                    json["token"] as? String
+                }
+                if (token != null) {
+                    Log.d(TAG, "Authenticated successfully via $endpoint")
+                    return token
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Auth failed on $endpoint: ${e.message}")
@@ -82,14 +84,16 @@ object PocketBaseApiClient {
                 .get()
                 .build()
 
-            val response = client.newCall(request).execute()
-            if (!response.isSuccessful) return null
+            return client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return@use null
 
-            val body = response.body?.string() ?: return null
-            val json = mapper.readValue<Map<String, Any?>>(body)
-            val items = json["items"] as? List<Map<String, Any?>>
-            
-            return items?.firstOrNull()?.get("id") as? String
+                val body = response.body?.string() ?: return@use null
+                val json = mapper.readValue<Map<String, Any?>>(body)
+                @Suppress("UNCHECKED_CAST")
+                val items = json["items"] as? List<Map<String, Any?>>
+
+                items?.firstOrNull()?.get("id") as? String
+            }
         } catch (e: Exception) {
             Log.e(TAG, "Error finding record: ${e.message}")
             return null
@@ -102,7 +106,7 @@ object PocketBaseApiClient {
     fun createRecord(creds: SyncCredentials, token: String, initialData: SyncPayload): String? {
         try {
             val baseUrl = getBaseUrl(creds)
-            // PB expects fields to match collection schema. 
+            // PB expects fields to match collection schema.
             // We assume a 'payload' JSON field.
             val bodyMap = mapOf("payload" to initialData)
             val requestBody = mapper.writeValueAsString(bodyMap).toRequestBody(JSON_MEDIA_TYPE)
@@ -113,15 +117,16 @@ object PocketBaseApiClient {
                 .post(requestBody)
                 .build()
 
-            val response = client.newCall(request).execute()
-            if (!response.isSuccessful) {
-                Log.e(TAG, "Failed to create record: ${response.code} — ${response.body?.string()}")
-                return null
-            }
+            return client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    Log.e(TAG, "Failed to create record: ${response.code} — ${response.body?.string()}")
+                    return@use null
+                }
 
-            val body = response.body?.string() ?: return null
-            val responseMap = mapper.readValue<Map<String, Any?>>(body)
-            return responseMap["id"] as? String
+                val body = response.body?.string() ?: return@use null
+                val responseMap = mapper.readValue<Map<String, Any?>>(body)
+                responseMap["id"] as? String
+            }
         } catch (e: Exception) {
             Log.e(TAG, "Error creating record: ${e.message}")
             return null
@@ -140,28 +145,29 @@ object PocketBaseApiClient {
                 .get()
                 .build()
 
-            val response = client.newCall(request).execute()
-            if (!response.isSuccessful) {
-                if (response.code == 429) {
-                    return ApiResult.RateLimited(60)
+            return client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    if (response.code == 429) {
+                        return@use ApiResult.RateLimited(60)
+                    }
+                    return@use ApiResult.Error("Failed to fetch record", response.code)
                 }
-                return ApiResult.Error("Failed to fetch record", response.code)
-            }
 
-            val body = response.body?.string() ?: return ApiResult.Error("Empty response body")
-            val json = mapper.readValue<Map<String, Any?>>(body)
-            
-            // PB returns the payload field as an object or we parse it
-            val payloadObj = json["payload"]
-            
-            val payloadJson = if (payloadObj is String) {
-                payloadObj
-            } else {
-                mapper.writeValueAsString(payloadObj)
+                val body = response.body?.string() ?: return@use ApiResult.Error("Empty response body")
+                val json = mapper.readValue<Map<String, Any?>>(body)
+
+                // PB returns the payload field as an object or we parse it
+                val payloadObj = json["payload"] ?: return@use ApiResult.Error("Missing payload field")
+
+                val payloadJson = if (payloadObj is String) {
+                    payloadObj
+                } else {
+                    mapper.writeValueAsString(payloadObj)
+                }
+
+                val payload = mapper.readValue<SyncPayload>(payloadJson)
+                ApiResult.Success(payload)
             }
-            
-            val payload = mapper.readValue<SyncPayload>(payloadJson)
-            return ApiResult.Success(payload)
         } catch (e: Exception) {
             Log.e(TAG, "Fetch record exception: ${e.message}")
             return ApiResult.Error(e.message ?: "Unknown error")
@@ -183,14 +189,15 @@ object PocketBaseApiClient {
                 .patch(requestBody)
                 .build()
 
-            val response = client.newCall(request).execute()
-            if (!response.isSuccessful) {
-                if (response.code == 429 || response.code == 403) {
-                    return ApiResult.RateLimited(60)
+            return client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    if (response.code == 429 || response.code == 403) {
+                        return@use ApiResult.RateLimited(60)
+                    }
+                    return@use ApiResult.Error("Failed to update record", response.code)
                 }
-                return ApiResult.Error("Failed to update record", response.code)
+                ApiResult.Success(Unit)
             }
-            return ApiResult.Success(Unit)
         } catch (e: Exception) {
             Log.e(TAG, "Update record exception: ${e.message}")
             return ApiResult.Error(e.message ?: "Unknown error")

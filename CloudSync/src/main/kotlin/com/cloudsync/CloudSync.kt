@@ -1,15 +1,17 @@
 package com.cloudsync
 
+import android.os.Handler
+import android.os.Looper
 import com.lagradost.api.Log
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.ExtractorLink
-import com.lagradost.cloudstream3.utils.Qualities
 
 /**
- * CloudSync MainAPI — provides a home page showing sync status and recent sync activity.
+ * CloudSync MainAPI — a live, multi-section dashboard inside CloudStream.
  *
- * This is NOT a content provider; it's a dashboard that shows sync information
- * within the CloudStream home screen interface.
+ * Sections:
+ * 1. Sync Status & Quick Actions (triggers sync or opens settings right from the card)
+ * 2. Synced Continue Watching preview (shows actual synced items with posters)
  */
 class CloudSync(val plugin: CloudSyncPlugin) : MainAPI() {
     override var name = "CloudSync"
@@ -17,168 +19,216 @@ class CloudSync(val plugin: CloudSyncPlugin) : MainAPI() {
     override var lang = "en"
     override val hasMainPage = true
     override val hasQuickSearch = false
-    override var mainUrl = "https://github.com"
+    override var mainUrl = "https://github.com/DeepBlue9789/cloudsync"
 
     override val mainPage = mainPageOf(
-        "" to "☁️ Sync Status"
+        "dashboard" to "☁️ CloudSync Dashboard"
     )
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse? {
+        if (page > 1) return null
+
         val creds = CloudSyncPlugin.getCredentials()
-        val items = mutableListOf<SearchResponse>()
+        val ctx = CloudStreamApp.context ?: plugin.activity
+        val lists = mutableListOf<HomePageList>()
 
         if (!creds.isConfigured()) {
-            // Show setup instruction
-            items.add(
-                newMovieSearchResponse(
-                    "⚙️ Setup Required — Open Extension Settings",
-                    "$mainUrl/setup",
-                    TvType.Others
-                ) {
-                    this.posterUrl = null
-                }
+            val setupItems = listOf(
+                newMovieSearchResponse("⚙️ Tap to Open CloudSync Settings", "$mainUrl/action/settings", TvType.Others),
+                newMovieSearchResponse("1️⃣ GitHub Gist: Token with 'gist' scope", "$mainUrl/setup/github", TvType.Others),
+                newMovieSearchResponse("2️⃣ Or self-host with PocketBase", "$mainUrl/setup/pocketbase", TvType.Others),
+                newMovieSearchResponse("3️⃣ Paste credentials & tap Setup & Sync", "$mainUrl/setup/done", TvType.Others)
             )
-            items.add(
-                newMovieSearchResponse(
-                    "1️⃣ Get a GitHub Personal Access Token",
-                    "$mainUrl/settings/tokens",
-                    TvType.Others
-                )
-            )
-            items.add(
-                newMovieSearchResponse(
-                    "2️⃣ Enter your token in CloudSync settings",
-                    "$mainUrl/settings",
-                    TvType.Others
-                )
-            )
-            items.add(
-                newMovieSearchResponse(
-                    "3️⃣ Token needs 'gist' scope permission",
-                    "$mainUrl/scopes",
-                    TvType.Others
-                )
-            )
+            lists.add(HomePageList("🚀 Quick Setup", setupItems, isHorizontalImages = false))
         } else {
-            // Show sync status
             val lastSync = CloudSyncPlugin.getLastSyncTime()
             val lastMessage = CloudSyncPlugin.getLastSyncMessage()
-            val timeAgo = if (lastSync > 0) {
-                formatTimeAgo(lastSync)
-            } else "Never"
+            val timeAgo = formatTimeAgo(lastSync)
+            val methodLabel = if (creds.syncMethod == "pocketbase") "PocketBase" else "GitHub Gist"
 
-            items.add(
+            val statusItems = mutableListOf<SearchResponse>(
                 newMovieSearchResponse(
-                    "✅ Sync Active — Last: $timeAgo",
+                    "✅ $methodLabel • $timeAgo",
                     "$mainUrl/status",
                     TvType.Others
-                )
-            )
-
-            items.add(
+                ),
+                newMovieSearchResponse(
+                    "⚡ Sync Now",
+                    "$mainUrl/action/sync",
+                    TvType.Others
+                ),
+                newMovieSearchResponse(
+                    "⚙️ Settings",
+                    "$mainUrl/action/settings",
+                    TvType.Others
+                ),
                 newMovieSearchResponse(
                     "📊 $lastMessage",
                     "$mainUrl/result",
                     TvType.Others
-                )
-            )
-
-            // Show device info
-            items.add(
+                ),
                 newMovieSearchResponse(
-                    "📱 Device: ${creds.deviceName} (${creds.deviceId})",
+                    "📱 ${creds.deviceName} (${creds.deviceId.ifBlank { "id" }})",
                     "$mainUrl/device",
                     TvType.Others
                 )
             )
 
-            // Show sync settings status
-            val autoLabel = if (creds.autoSync) "ON" else "OFF"
-            val openLabel = if (creds.syncOnOpen) "ON" else "OFF"
-            val playLabel = if (creds.syncOnPlaybackEnd) "ON" else "OFF"
-
-            items.add(
-                newMovieSearchResponse(
-                    "⚙️ Auto: $autoLabel | On Open: $openLabel | On Pause: $playLabel",
-                    "$mainUrl/settings",
-                    TvType.Others
-                )
-            )
-
-            // Try to show data summary
-            try {
-                val ctx = plugin.activity
-                if (ctx != null) {
+            if (ctx != null) {
+                try {
                     val summary = LocalDataManager.getSyncSummary(ctx)
-                    items.add(
+                    statusItems.add(
                         newMovieSearchResponse(
-                            "📦 Local: ${summary["playbackPositions"]} positions, ${summary["watchHistory"]} history, ${summary["resumeWatching"]} resume",
+                            "📦 ${summary["playbackPositions"]} pos • ${summary["watchHistory"]} list • ${summary["resumeWatching"]} resume",
                             "$mainUrl/data",
                             TvType.Others
                         )
                     )
+                } catch (e: Exception) {
+                    Log.w("CloudSync", "Could not get data summary: ${e.message}")
                 }
-            } catch (e: Exception) {
-                Log.w("CloudSync", "Could not get data summary: ${e.message}")
+            }
+
+            lists.add(HomePageList("☁️ Sync Status & Actions", statusItems, isHorizontalImages = false))
+
+            // Show a real preview of synced Continue Watching items (with posters & episode badges)
+            if (ctx != null) {
+                try {
+                    val resumeEntries = LocalDataManager.readAllResumeWatching(ctx)
+                        .values
+                        .sortedByDescending { it.lastUpdated }
+                        .take(20)
+
+                    if (resumeEntries.isNotEmpty()) {
+                        val resumeCards = resumeEntries.map { entry ->
+                            val epLabel = when {
+                                entry.season != null && entry.episode != null -> "S${entry.season} E${entry.episode}"
+                                entry.episode != null -> "Ep ${entry.episode}"
+                                else -> null
+                            }
+                            val displayTitle = if (epLabel != null && entry.name.isNotBlank()) {
+                                "${entry.name} ($epLabel)"
+                            } else {
+                                entry.name.ifBlank { entry.apiName.ifBlank { "Synced item" } }
+                            }
+                            newMovieSearchResponse(
+                                displayTitle,
+                                "$mainUrl/resume/${entry.parentId ?: entry.id ?: entry.name.hashCode()}",
+                                TvType.Others
+                            ) {
+                                this.posterUrl = entry.posterUrl
+                            }
+                        }
+                        lists.add(
+                            HomePageList(
+                                "▶️ Synced Continue Watching (${resumeEntries.size})",
+                                resumeCards,
+                                isHorizontalImages = false
+                            )
+                        )
+                    }
+                } catch (e: Exception) {
+                    Log.w("CloudSync", "Could not load resume preview: ${e.message}")
+                }
             }
         }
 
         return newHomePageResponse(
-            list = listOf(HomePageList(request.name, items)),
+            list = lists,
             hasNext = false
         )
     }
 
-    override suspend fun search(query: String): List<SearchResponse>? {
-        return null // Not a content provider
-    }
+    override suspend fun search(query: String): List<SearchResponse>? = null
 
     override suspend fun load(url: String): LoadResponse? {
         val creds = CloudSyncPlugin.getCredentials()
+        val ctx = CloudStreamApp.context ?: plugin.activity
 
-        // Provide helpful info when items are clicked
+        // Handle interactive action cards directly from the dashboard
+        if (url.endsWith("/action/settings")) {
+            val uiCtx = plugin.activity ?: ctx
+            if (uiCtx != null) {
+                Handler(Looper.getMainLooper()).post {
+                    try {
+                        CloudSyncSettings.showSettingsDialog(uiCtx)
+                    } catch (e: Exception) {
+                        Log.e("CloudSync", "Failed to open settings from dashboard: ${e.message}")
+                    }
+                }
+            }
+            return newMovieLoadResponse(
+                "Opening CloudSync Settings…",
+                url,
+                TvType.Others,
+                url
+            ) {
+                this.plot = "CloudSync settings dialog opened. You can also access it anytime from Settings → Extensions → CloudSync."
+            }
+        }
+
+        if (url.endsWith("/action/sync") && creds.isConfigured() && ctx != null) {
+            val result = if (creds.syncMethod == "pocketbase") {
+                PocketBaseSyncManager.fullSync(ctx, creds)
+            } else {
+                GitHubSyncManager.fullSync(ctx, creds)
+            }
+            CloudSyncPlugin.saveLastSyncResult(result)
+            if (result.success) {
+                CloudSyncPlugin.triggerUIRefresh()
+            }
+            return newMovieLoadResponse(
+                if (result.success) "✅ Sync Complete" else "❌ Sync Failed",
+                url,
+                TvType.Others,
+                url
+            ) {
+                this.plot = buildString {
+                    appendLine(result.message)
+                    appendLine()
+                    appendLine("Pulled: ${result.itemsPulled} • Pushed: ${result.itemsPushed}")
+                    appendLine("Updated: ${formatTimeAgo(result.timestamp)}")
+                }
+            }
+        }
+
+        val summaryText = if (ctx != null) {
+            try {
+                val s = LocalDataManager.getSyncSummary(ctx)
+                "Positions: ${s["playbackPositions"]} | Watchlist: ${s["watchHistory"]} | Resume: ${s["resumeWatching"]} | Prefs: ${s["preferences"]}"
+            } catch (_: Exception) {
+                "Unavailable"
+            }
+        } else "Unavailable"
+
         return newMovieLoadResponse(
-            "CloudSync — Cross-Device Playback Sync",
+            "CloudSync — Cross-Device Sync",
             url,
             TvType.Others,
             url
         ) {
             this.plot = buildString {
-                appendLine("☁️ CloudSync — Sync your playback history between devices via GitHub")
-                appendLine()
                 if (!creds.isConfigured()) {
-                    appendLine("━━━ SETUP INSTRUCTIONS ━━━")
+                    appendLine("CloudSync is not configured yet.")
                     appendLine()
-                    appendLine("1. Go to github.com/settings/tokens")
-                    appendLine("2. Create a Personal Access Token (classic)")
-                    appendLine("3. Select 'gist' scope")
-                    appendLine("4. Copy the token")
-                    appendLine("5. Open CloudSync extension settings in CloudStream")
-                    appendLine("6. Paste your token")
-                    appendLine("7. Set your device name")
-                    appendLine("8. Tap 'Save & Sync'")
+                    appendLine("• GitHub Gist: Create a classic PAT with 'gist' scope.")
+                    appendLine("• PocketBase: Enter your server URL, email, password, and collection.")
                     appendLine()
-                    appendLine("Your data is stored in a private GitHub Gist.")
+                    appendLine("Open Settings → Extensions → CloudSync (or tap the Settings card) to get started.")
                 } else {
-                    appendLine("━━━ SYNC STATUS ━━━")
-                    appendLine()
-                    appendLine("Device: ${creds.deviceName}")
+                    val provider = if (creds.syncMethod == "pocketbase") "PocketBase" else "GitHub Gist"
+                    appendLine("Provider: $provider")
+                    appendLine("Device: ${creds.deviceName} (${creds.deviceId})")
                     appendLine("Last sync: ${formatTimeAgo(CloudSyncPlugin.getLastSyncTime())}")
-                    appendLine("Status: ${CloudSyncPlugin.getLastSyncMessage()}")
+                    appendLine("Result: ${CloudSyncPlugin.getLastSyncMessage()}")
                     appendLine()
-                    appendLine("━━━ WHAT GETS SYNCED ━━━")
+                    appendLine("Local data: $summaryText")
                     appendLine()
-                    appendLine("✅ Exact playback position (millisecond precision)")
-                    appendLine("✅ Watch history & bookmarks")
-                    appendLine("✅ Continue watching entries")
-                    appendLine("✅ Episode & season selection")
-                    appendLine()
-                    appendLine("━━━ HOW IT WORKS ━━━")
-                    appendLine()
-                    appendLine("• Playback positions are synced in real-time")
-                    appendLine("• Half-watched movies resume from exact timestamp")
-                    appendLine("• Conflicts resolved by latest timestamp")
-                    appendLine("• Data stored securely in your private GitHub Gist")
+                    appendLine("Toggles:")
+                    appendLine("• Auto-Sync: ${if (creds.autoSync) "ON" else "OFF"}")
+                    appendLine("• Sync on Open: ${if (creds.syncOnOpen) "ON" else "OFF"}")
+                    appendLine("• Sync on Pause/Exit: ${if (creds.syncOnPlaybackEnd) "ON" else "OFF"}")
+                    appendLine("• Auto-Dismiss Donation Popups: ${if (creds.autoDismissDonationPopups) "ON" else "OFF"}")
                 }
             }
         }
@@ -189,12 +239,10 @@ class CloudSync(val plugin: CloudSyncPlugin) : MainAPI() {
         isCasting: Boolean,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
-    ): Boolean {
-        return false // Not a content provider
-    }
+    ): Boolean = false
 
     private fun formatTimeAgo(timestamp: Long): String {
-        if (timestamp == 0L) return "Never"
+        if (timestamp <= 0L) return "Never"
         val diff = System.currentTimeMillis() - timestamp
         return when {
             diff < 60_000 -> "Just now"

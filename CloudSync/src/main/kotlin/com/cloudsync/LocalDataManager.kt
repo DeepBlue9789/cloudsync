@@ -2,6 +2,7 @@ package com.cloudsync
 
 import java.io.File
 import android.content.Context
+import com.fasterxml.jackson.databind.DeserializationFeature
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.fasterxml.jackson.module.kotlin.readValue
 import com.lagradost.api.Log
@@ -21,6 +22,7 @@ import com.lagradost.cloudstream3.utils.DataStore.getSharedPrefs
  * - Episode selection: "{account}/result_episode/{id}" → int
  * - Season selection: "{account}/result_season/{id}" → int
  * - Dub status: "{account}/result_dub/{id}" → JSON
+ * - Header metadata cache: "download_header_cache/{parentId}" → JSON
  */
 object LocalDataManager {
     private const val TAG = "CloudSync-Local"
@@ -29,6 +31,7 @@ object LocalDataManager {
     private const val DELETED_RESUME_FILE = "cloudsync_deleted_resume.json"
 
     private val mapper = jacksonObjectMapper()
+        .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
 
     data class CachedPos(
         val position: Long,
@@ -98,13 +101,15 @@ object LocalDataManager {
         }
     }
 
-    // CloudStream DataStore key prefixes (from DataStoreHelper.kt)
+    // CloudStream DataStore key prefixes (from DataStoreHelper.kt & DataStore.kt)
     private const val VIDEO_POS_DUR = "video_pos_dur"
     private const val RESULT_WATCH_STATE = "result_watch_state"
     private const val RESULT_WATCH_STATE_DATA = "result_watch_state_data"
     private const val RESULT_RESUME_WATCHING = "result_resume_watching_2"
     private const val RESULT_EPISODE = "result_episode"
     private const val RESULT_SEASON = "result_season"
+    private const val DOWNLOAD_HEADER_CACHE = "download_header_cache"
+    private const val DOWNLOAD_HEADER_CACHE_BACKUP = "BACKUP_download_header_cache"
 
     // Account index is typically "0" for the default profile
     private fun getAccountPrefix(): String {
@@ -297,6 +302,11 @@ object LocalDataManager {
                         }
                     }
 
+                    val parentId = (data["parentId"] as? Number)?.toInt()
+                    val headerId = parentId?.toString() ?: mediaId
+                    val headerCacheJson = (allEntries["$DOWNLOAD_HEADER_CACHE/$headerId"] as? String)
+                        ?: (allEntries["$DOWNLOAD_HEADER_CACHE_BACKUP/$headerId"] as? String)
+
                     resume[mediaId] = ResumeEntry(
                         name = data["name"] as? String ?: "",
                         url = data["url"] as? String ?: "",
@@ -304,12 +314,13 @@ object LocalDataManager {
                         type = data["type"] as? String ?: "",
                         posterUrl = data["posterUrl"] as? String,
                         id = (data["id"] as? Number)?.toInt(),
-                        parentId = (data["parentId"] as? Number)?.toInt(),
+                        parentId = parentId,
                         episode = (data["episode"] as? Number)?.toInt(),
                         season = (data["season"] as? Number)?.toInt(),
                         isFromDownload = data["isFromDownload"] as? Boolean ?: false,
                         lastUpdated = updateTime,
-                        rawJson = jsonStr
+                        rawJson = jsonStr,
+                        headerCacheJson = headerCacheJson
                     )
                 } catch (e: Exception) {
                     Log.w(TAG, "Failed to parse resume entry for key $key: ${e.message}")
@@ -386,14 +397,15 @@ object LocalDataManager {
             // Write the watch state integer
             editor.putInt(stateKey, entry.watchState)
 
-            // Write the full watch state data as JSON
+            // Write the full watch state data as JSON (preserving latestUpdatedTime to avoid sync loops)
             val data = mapOf(
                 "name" to entry.name,
                 "url" to entry.url,
                 "apiName" to entry.apiName,
                 "type" to entry.type,
                 "posterUrl" to entry.posterUrl,
-                "watchState" to entry.watchState
+                "watchState" to entry.watchState,
+                "latestUpdatedTime" to entry.lastUpdated
             )
             val jsonStr = mapper.writeValueAsString(data)
             editor.putString(dataKey, jsonStr)
@@ -438,8 +450,19 @@ object LocalDataManager {
             }
 
             val prefs = context.getSharedPrefs()
+            val editor = prefs.edit().putString(key, json)
+
+            // Restore download_header_cache/{parentId} so HomeViewModel.getResumeWatching()
+            // displays this item even if this device has never opened it before.
+            val headerJson = entry.headerCacheJson
+            if (!headerJson.isNullOrBlank()) {
+                val headerId = entry.parentId?.toString() ?: mediaId
+                val headerKey = "$DOWNLOAD_HEADER_CACHE/$headerId"
+                editor.putString(headerKey, headerJson)
+            }
+
             // Use commit() for synchronous write
-            prefs.edit().putString(key, json).commit()
+            editor.commit()
             
             val cache = getStateCache(context, "resume")
             cache[mediaId] = CachedState(json.hashCode(), entry.lastUpdated)

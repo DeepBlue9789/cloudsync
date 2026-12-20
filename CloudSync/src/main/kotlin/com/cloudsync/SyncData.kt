@@ -1,5 +1,6 @@
 package com.cloudsync
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties
 import com.fasterxml.jackson.annotation.JsonProperty
 
 /**
@@ -7,6 +8,7 @@ import com.fasterxml.jackson.annotation.JsonProperty
  * One gist file = one device's full sync state.
  * On merge, we compare per-item timestamps.
  */
+@JsonIgnoreProperties(ignoreUnknown = true)
 data class SyncPayload(
     @JsonProperty("version") val version: Int = 1,
     @JsonProperty("lastSync") val lastSync: Long = 0L,
@@ -23,6 +25,7 @@ data class SyncPayload(
  * A simple preference entry to store primitive types from SharedPreferences.
  * Used for syncing profiles and source priority settings.
  */
+@JsonIgnoreProperties(ignoreUnknown = true)
 data class PrefEntry(
     @JsonProperty("valueStr") val valueStr: String = "",
     @JsonProperty("type") val type: String = "String",
@@ -33,6 +36,7 @@ data class PrefEntry(
  * Watch history entry — tracks what the user has added to their watch list
  * and what state it's in (watching, completed, dropped, etc.)
  */
+@JsonIgnoreProperties(ignoreUnknown = true)
 data class WatchEntry(
     @JsonProperty("name") val name: String = "",
     @JsonProperty("url") val url: String = "",
@@ -49,6 +53,7 @@ data class WatchEntry(
  *
  * Key format in CloudStream: "{account}/video_pos_dur/{id}" → {"position": ms, "duration": ms}
  */
+@JsonIgnoreProperties(ignoreUnknown = true)
 data class PlaybackPosition(
     @JsonProperty("position") val position: Long = 0L,
     @JsonProperty("duration") val duration: Long = 0L,
@@ -59,7 +64,9 @@ data class PlaybackPosition(
 /**
  * Resume watching entry — the data CloudStream uses to show "Continue Watching" on home screen.
  * Key format: "{account}/result_resume_watching_2/{id}" → JSON
+ * Metadata cache key: "download_header_cache/{parentId}" → JSON
  */
+@JsonIgnoreProperties(ignoreUnknown = true)
 data class ResumeEntry(
     @JsonProperty("name") val name: String = "",
     @JsonProperty("url") val url: String = "",
@@ -75,12 +82,15 @@ data class ResumeEntry(
     @JsonProperty("duration") val duration: Long? = null,
     @JsonProperty("lastUpdated") val lastUpdated: Long = 0L,
     // Store the raw JSON string from CloudStream so we can restore it perfectly
-    @JsonProperty("rawJson") val rawJson: String? = null
+    @JsonProperty("rawJson") val rawJson: String? = null,
+    // Store download_header_cache/{parentId} JSON so Continue Watching renders on devices that never opened the item
+    @JsonProperty("headerCacheJson") val headerCacheJson: String? = null
 )
 
 /**
  * Credentials stored locally.
  */
+@JsonIgnoreProperties(ignoreUnknown = true)
 data class SyncCredentials(
     @JsonProperty("syncMethod") val syncMethod: String = "github", // "github" or "pocketbase"
     
@@ -101,7 +111,8 @@ data class SyncCredentials(
     @JsonProperty("autoSync") val autoSync: Boolean = true,
     @JsonProperty("syncOnOpen") val syncOnOpen: Boolean = true,
     @JsonProperty("syncOnPlaybackEnd") val syncOnPlaybackEnd: Boolean = true,
-    @JsonProperty("showSyncToasts") val showSyncToasts: Boolean = false
+    @JsonProperty("showSyncToasts") val showSyncToasts: Boolean = false,
+    @JsonProperty("autoDismissDonationPopups") val autoDismissDonationPopups: Boolean = false
 ) {
     fun isConfigured(): Boolean {
         return if (syncMethod == "pocketbase") {
@@ -119,6 +130,7 @@ data class SyncCredentials(
  * Internal PosDur class matching CloudStream's storage format.
  * This is the exact format CloudStream uses in video_pos_dur keys.
  */
+@JsonIgnoreProperties(ignoreUnknown = true)
 data class PosDur(
     @JsonProperty("position") val position: Long = 0L,
     @JsonProperty("duration") val duration: Long = 0L

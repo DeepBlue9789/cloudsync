@@ -240,7 +240,13 @@ object GitHubSyncManager {
             local.resumeWatching,
             remote.resumeWatching
         ) { localItem, remoteItem ->
-            if (localItem.lastUpdated >= remoteItem.lastUpdated) localItem else remoteItem
+            val winner = if (localItem.lastUpdated >= remoteItem.lastUpdated) localItem else remoteItem
+            val fallbackHeader = localItem.headerCacheJson ?: remoteItem.headerCacheJson
+            if (winner.headerCacheJson == null && fallbackHeader != null) {
+                winner.copy(headerCacheJson = fallbackHeader)
+            } else {
+                winner
+            }
         }
 
         val mergedPrefs = mergeByTimestamp(
@@ -377,7 +383,10 @@ object GitHubSyncManager {
             }
 
             val localEntry = localPayload.resumeWatching[mediaId]
-            if (localEntry == null || mergedEntry.lastUpdated > localEntry.lastUpdated) {
+            val missingHeaderLocally = localEntry != null &&
+                localEntry.headerCacheJson.isNullOrBlank() &&
+                !mergedEntry.headerCacheJson.isNullOrBlank()
+            if (localEntry == null || mergedEntry.lastUpdated > localEntry.lastUpdated || missingHeaderLocally) {
                 LocalDataManager.writeResumeWatching(context, mediaId, mergedEntry)
                 // Also sync episode/season state for series
                 if (mergedEntry.episode != null || mergedEntry.season != null) {
